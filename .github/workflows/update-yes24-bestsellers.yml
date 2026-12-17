@@ -28,7 +28,7 @@ jobs:
           YES24_API_ENDPOINT: ${{ secrets.YES24_API_ENDPOINT }}
           FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
         run: |
-          node -e '
+          cat << 'EOF' > sync.js
           const admin = require("firebase-admin");
 
           const now = new Date();
@@ -62,3 +62,69 @@ jobs:
             try {
               const res = await fetch(endpoint, {
                 headers: {
+                  "X-Api-Key": apiKey,
+                  "Accept": "application/json"
+                }
+              });
+              if (!res.ok) throw new Error(`YES24 API HTTP ${res.status}`);
+              const raw = await res.json();
+
+              const list = Array.isArray(raw) ? raw : (raw.items || raw.list || raw.data || []);
+              const normalized = list
+                .slice(0, 10)
+                .map((item, idx) => ({
+                  rank: Number(item.rank) || idx + 1,
+                  title: String(item.title || item.goodsName || item.name || "").trim(),
+                  author: String(item.author || item.authorName || "저자 미상").trim(),
+                  publisher: String(item.publisher || item.companyName || "출판사 정보 없음").trim(),
+                  pubDate: String(item.pubDate || item.saleDate || "").trim(),
+                  summary: String(item.summary || item.description || "YES24 월간 베스트셀러 도서입니다.").slice(0, 140)
+                }))
+                .filter(b => b.title);
+
+              if (normalized.length >= 5) {
+                return {
+                  rankings: { ...fallbackRankings, "전체": normalized },
+                  source: "YES24 Open API"
+                };
+              }
+              throw new Error("정규화된 도서 항목이 부족합니다.");
+            } catch (err) {
+              console.warn("YES24 API 조회 실패, 폴백 데이터 사용:", err.message);
+              return { rankings: fallbackRankings, source: "YES24 월간 큐레이션(폴백)" };
+            }
+          }
+
+          (async () => {
+            const serviceAccountRaw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+            if (!serviceAccountRaw) {
+              console.error("FIREBASE_SERVICE_ACCOUNT_JSON 시크릿이 비어 있습니다.");
+              process.exit(1);
+            }
+
+            const serviceAccount = JSON.parse(serviceAccountRaw);
+            if (!admin.apps.length) {
+              admin.initializeApp({
+                credential: admin.credential.cert(serviceAccount)
+              });
+            }
+
+            const db = admin.firestore();
+            const { rankings, source } = await fetchYes24IfConfigured();
+
+            const docPath = "artifacts/duncans-bookcase-prod/public/data/bestsellers/monthly";
+            await db.doc(docPath).set({
+              yearMonth,
+              updatedLabel,
+              source,
+              rankings,
+              updatedAt: admin.firestore.FieldValue.serverTimestamp()
+            }, { merge: true });
+
+            console.log("Firestore 저장 완료:", docPath, yearMonth, source);
+          })().catch(err => {
+            console.error("워크플로우 실행 오류:", err);
+            process.exit(1);
+          });
+          EOF
+          node sync.js
